@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       base_url:
-        description: 'Direct URL to EvoX 12.4 rhodep ZIP'
+        description: 'Direct URL to Android 17 rhodep ZIP'
         required: true
       port_url:
         description: 'Direct URL to ColorOS 17 CPH2865 Full OTA ZIP'
@@ -36,13 +36,13 @@ jobs:
           chmod +x /usr/local/bin/payload-dumper-go
           payload-dumper-go -h || true
 
-      - name: Download and Dump Base (EvoX 12.4)
+      - name: Download and Dump Base (Android 17 rhodep)
         run: |
           mkdir -p work/base work/port
           aria2c -x 16 -s 16 -U "Mozilla/5.0" -o base.zip "${{ github.event.inputs.base_url }}"
           ls -lh base.zip && file base.zip
           payload-dumper-go -l base.zip
-          payload-dumper-go -p boot,vendor_boot,dtbo,vbmeta,vendor,odm -o work/base base.zip
+          payload-dumper-go -p boot,vendor_boot,dtbo,vbmeta,vendor -o work/base base.zip
           rm -f base.zip
 
       - name: Download and Dump Donor (ColorOS 17)
