@@ -19,39 +19,73 @@ on:
         type: choice
         options: [erofs, ext4]
         default: erofs
+      lpmake_url:
+        description: 'Optional URL to a Linux x86_64 lpmake binary or archive'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Free Disk Space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
+      - name: Check Disk Space
+        run: df -h /
 
-      - name: Install Porting Tools
+      - name: Install Porting Tools & Check SELinux xattr Support
         env:
           GH_TOKEN: ${{ github.token }}
+          LPMAKE_URL: ${{ github.event.inputs.lpmake_url }}
         run: |
           sudo apt-get update
           sudo apt-get install -y aria2 erofs-utils android-sdk-libsparse-utils attr e2fsprogs p7zip-full cpio lz4 zstd file python3 git
-          sudo apt-get install -y lpmake 2>/dev/null || echo "lpmake not in apt; size audit and patched images will still run"
           gh release download --repo ssut/payload-dumper-go --pattern '*linux_amd64.tar.gz' -D /tmp/pdg
           tar -xzf /tmp/pdg/*linux_amd64.tar.gz -C /tmp/pdg payload-dumper-go
           sudo mv /tmp/pdg/payload-dumper-go /usr/local/bin/
           chmod +x /usr/local/bin/payload-dumper-go
-          command -v lpmake || echo "MISSING_LPMAKE"
+
+          echo "=== erofs-utils flags (xattr / context) ==="
+          fsck.erofs --help 2>&1 | grep -iE 'xattr|preserve|extract|selinux|context' || true
+          mkfs.erofs --help 2>&1 | grep -iE 'xattr|preserve|selinux|context' || true
+
+          echo "=== Runner FS security.selinux xattr test ==="
+          touch /tmp/xtest
+          if sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" /tmp/xtest 2>&1 && \
+             sudo getfattr -d -m security.selinux /tmp/xtest | grep -q 'security.selinux='; then
+            echo "RUNNER_FS_SELINUX_XATTR=OK"
+          else
+            echo "RUNNER_FS_SELINUX_XATTR=UNSUPPORTED"
+          fi
+          rm -f /tmp/xtest
+
+          echo "=== Kernel erofs mount module check ==="
+          sudo modprobe erofs 2>/dev/null || true
+          grep -i erofs /proc/filesystems || echo "KERNEL_EROFS_MOUNT=UNAVAILABLE"
+
+          echo "=== lpmake check ==="
+          if [ -n "$LPMAKE_URL" ]; then
+            mkdir -p /tmp/lpm
+            aria2c -x 8 -s 8 -o lpmake_dl -d /tmp/lpm "$LPMAKE_URL"
+            if file /tmp/lpm/lpmake_dl | grep -qi 'zip'; then
+              7z x -y -o/tmp/lpm /tmp/lpm/lpmake_dl >/dev/null
+            elif file /tmp/lpm/lpmake_dl | grep -qiE 'gzip|xz|tar'; then
+              tar -xf /tmp/lpm/lpmake_dl -C /tmp/lpm || true
+            fi
+            FOUND=$(find /tmp/lpm -type f -name 'lpmake*' ! -name '*_dl' | head -n 1)
+            if [ -n "$FOUND" ]; then
+              chmod +x "$FOUND"
+              sudo mv "$FOUND" /usr/local/bin/lpmake
+            fi
+          fi
+          command -v lpmake || {
+            echo "MISSING_LPMAKE"
+            apt-cache search --names-only 'lpmake|android-tools' || true
+          }
 
       - name: Download and Dump Base (rhodep)
         run: |
           mkdir -p work/base work/port unpacked out
           aria2c -x 16 -s 16 -U "Mozilla/5.0" -o base.zip "${{ github.event.inputs.base_url }}"
-          payload-dumper-go -q -p boot,vendor_boot,dtbo,vbmeta,vendor -o work/base base.zip
+          payload-dumper-go -q -p boot,vendor_boot,dtbo,vbmeta,vbmeta_system,vendor -o work/base base.zip
           rm -f base.zip
           file work/base/vendor.img work/base/vendor_boot.img
 
@@ -64,22 +98,26 @@ jobs:
           payload-dumper-go -q -p "$PARTS" -o work/port port.zip
           rm -f port.zip
 
-      - name: Audit Donor 32-bit/64-bit ABI & Zygote
+      - name: Audit Donor ABI, Zygote, & /my_* Mount Points
         run: |
           for p in system system_ext product; do
             echo "=== $p ==="
             mkdir -p /tmp/chk_$p
             sudo fsck.erofs --extract=/tmp/chk_$p work/port/${p}.img
-            find /tmp/chk_$p -maxdepth 3 -name 'build.prop' -exec grep -iE 'abilist|zygote|ro\.system\.product\.cpu|ro\.build\.version\.release|ro\.build\.display\.id' {} + 2>/dev/null || true
-            ls -d /tmp/chk_$p/system/lib /tmp/chk_$p/system/lib64 /tmp/chk_$p/lib /tmp/chk_$p/lib64 /tmp/chk_$p/system/bin/app_process* /tmp/chk_$p/bin/app_process* 2>/dev/null || true
+            sudo find /tmp/chk_$p -maxdepth 3 -name 'build.prop' -exec grep -iE 'abilist|zygote|ro\.system\.product\.cpu|ro\.build\.version\.release|ro\.build\.display\.id' {} + 2>/dev/null || true
+            sudo ls -d /tmp/chk_$p/system/lib /tmp/chk_$p/system/lib64 /tmp/chk_$p/lib /tmp/chk_$p/lib64 /tmp/chk_$p/system/bin/app_process* /tmp/chk_$p/bin/app_process* 2>/dev/null || true
+            if [ "$p" = "system" ]; then
+              echo "--- Root /my_* mount-point dirs in system.img ---"
+              sudo ls -ld /tmp/chk_system/my_* 2>/dev/null || echo "WARN: NO_MY_MOUNTPOINTS_IN_SYSTEM_ROOT"
+            fi
             sudo rm -rf /tmp/chk_$p
           done
 
-      - name: Patch vendor fstab.qcom for my_* & No AVB
+      - name: Patch vendor.img fstab.qcom (ext2/3/4 Fix)
         run: |
           VTYPE=$(file -b work/base/vendor.img)
           echo "vendor.img type: $VTYPE"
-          PATCH_PY=$(cat << 'EOF'
+          cat << 'EOF' > /tmp/patch_fstab.py
           import sys
           path = sys.argv[1]
           with open(path, 'r') as f:
@@ -100,37 +138,159 @@ jobs:
           with open(path, 'w') as f:
               f.writelines(out)
           EOF
-          )
-          if echo "$VTYPE" | grep -qi 'ext4'; then
-            mkdir -p mnt_vendor
+          if echo "$VTYPE" | grep -qiE 'ext[234]'; then
+            sudo tune2fs -l work/base/vendor.img 2>/dev/null | grep -iE 'features|block count|free blocks|volume name' || true
             if sudo tune2fs -l work/base/vendor.img 2>/dev/null | grep -q shared_blocks; then
               sudo e2fsck -fy -E unshare_blocks work/base/vendor.img || true
             fi
+            sudo e2fsck -fy work/base/vendor.img || true
+            mkdir -p mnt_vendor
             sudo mount -o loop,rw work/base/vendor.img mnt_vendor
-            sudo python3 -c "$PATCH_PY" mnt_vendor/etc/fstab.qcom
-            echo "=== Patched vendor fstab.qcom (tail) ==="
-            sudo tail -n 20 mnt_vendor/etc/fstab.qcom
+            FREE_KB=$(df -k mnt_vendor | tail -n 1 | awk '{print $4}')
+            echo "vendor.img free space before patch: ${FREE_KB} KB"
+            if [ "${FREE_KB:-0}" -lt 4096 ]; then
+              sudo umount mnt_vendor
+              truncate -s +16M work/base/vendor.img
+              sudo e2fsck -fy work/base/vendor.img || true
+              sudo resize2fs work/base/vendor.img
+              sudo mount -o loop,rw work/base/vendor.img mnt_vendor
+            fi
+            if [ -f mnt_vendor/etc/fstab.qcom ]; then
+              echo "--- fstab.qcom SELinux BEFORE ---"
+              sudo getfattr -d -m security.selinux mnt_vendor/etc/fstab.qcom || true
+              sudo python3 /tmp/patch_fstab.py mnt_vendor/etc/fstab.qcom
+              echo "--- fstab.qcom SELinux AFTER ---"
+              sudo getfattr -d -m security.selinux mnt_vendor/etc/fstab.qcom || true
+              echo "=== Patched vendor fstab.qcom (tail) ==="
+              sudo tail -n 22 mnt_vendor/etc/fstab.qcom
+              echo "VENDOR_FSTAB_PATCHED=OK"
+            else
+              echo "WARN: etc/fstab.qcom not found in vendor.img"
+              sudo find mnt_vendor/etc -maxdepth 2 -name 'fstab*' || true
+            fi
+            sudo sync
             sudo umount mnt_vendor
+            sudo e2fsck -fy work/base/vendor.img || true
           else
-            echo "vendor.img is not plain ext4 ($VTYPE); needs EROFS unpack/repack."
+            echo "WARN: vendor.img is neither ext2/3/4 ($VTYPE); needs EROFS unpack/repack."
           fi
 
-      - name: Extract, Check SELinux xattrs, Debloat, & Repack my_stock / my_product
+      - name: Inspect & Patch vendor_boot.img Ramdisk fstab
         run: |
+          if ! git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg /tmp/mkbootimg; then
+            echo "VBOOT_STATUS=SKIPPED_CLONE_FAILED"
+            exit 0
+          fi
+          mkdir -p unpacked/vboot
+          python3 /tmp/mkbootimg/unpack_bootimg.py --boot_img work/base/vendor_boot.img --out unpacked/vboot --format=mkbootimg | tee unpacked/vboot_args.txt
+          ls -lh unpacked/vboot
+          PATCHED_ANY=0
+          for RAM in unpacked/vboot/vendor_ramdisk*; do
+            [ -f "$RAM" ] || continue
+            RTYPE=$(file -b "$RAM")
+            echo "=== Ramdisk $(basename "$RAM"): $RTYPE ==="
+            RD_DIR="/tmp/rd_$(basename "$RAM")"
+            mkdir -p "$RD_DIR"
+            CPIO_OUT="/tmp/$(basename "$RAM").cpio"
+            MODE="unknown"
+            if echo "$RTYPE" | grep -qi 'LZ4 compressed data (v0'; then
+              lz4 -l -d -f "$RAM" "$CPIO_OUT" && MODE="lz4_legacy"
+            elif echo "$RTYPE" | grep -qi 'LZ4'; then
+              lz4 -d -f "$RAM" "$CPIO_OUT" && MODE="lz4_frame"
+            elif echo "$RTYPE" | grep -qi 'gzip'; then
+              gzip -dc "$RAM" > "$CPIO_OUT" && MODE="gzip"
+            elif echo "$RTYPE" | grep -qi 'Zstandard'; then
+              zstd -d -f "$RAM" -o "$CPIO_OUT" && MODE="zstd"
+            elif echo "$RTYPE" | grep -qi 'cpio'; then
+              cp "$RAM" "$CPIO_OUT" && MODE="cpio"
+            fi
+            if [ "$MODE" = "unknown" ]; then
+              echo "WARN: Unsupported ramdisk compression for $(basename "$RAM")"
+              continue
+            fi
+            (cd "$RD_DIR" && sudo cpio -id --quiet < "$CPIO_OUT")
+            FSTABS=$(sudo find "$RD_DIR" -maxdepth 3 -name 'fstab*' -type f)
+            echo "Found ramdisk fstabs: $FSTABS"
+            if [ -n "$FSTABS" ]; then
+              for F in $FSTABS; do
+                if sudo grep -q 'logical' "$F" && sudo grep -q 'first_stage_mount' "$F"; then
+                  echo "Patching $F"
+                  sudo python3 /tmp/patch_fstab.py "$F"
+                  sudo tail -n 20 "$F"
+                  PATCHED_ANY=1
+                fi
+              done
+              if [ "$PATCHED_ANY" = "1" ]; then
+                NEW_CPIO="/tmp/$(basename "$RAM")_new.cpio"
+                sudo sh -c 'cd "$1" && find . | cpio -o -H newc --quiet' _ "$RD_DIR" > "$NEW_CPIO"
+                case "$MODE" in
+                  lz4_legacy) lz4 -l -9 -f "$NEW_CPIO" "$RAM" ;;
+                  lz4_frame)  lz4 -9 -f "$NEW_CPIO" "$RAM" ;;
+                  gzip)       gzip -9 -c "$NEW_CPIO" > "$RAM" ;;
+                  zstd)       zstd -19 -f "$NEW_CPIO" -o "$RAM" ;;
+                  cpio)       cp "$NEW_CPIO" "$RAM" ;;
+                esac
+                echo "Recompressed $(basename "$RAM") using $MODE"
+              fi
+            fi
+            sudo rm -rf "$RD_DIR" "$CPIO_OUT" "/tmp/$(basename "$RAM")_new.cpio"
+          done
+          if [ "$PATCHED_ANY" = "1" ]; then
+            python3 - << 'PYEOF'
+          import shlex, subprocess
+          with open('unpacked/vboot_args.txt') as f:
+              raw = f.read().strip()
+          args = shlex.split(raw)
+          cmd = ['python3', '/tmp/mkbootimg/mkbootimg.py', *args, '--vendor_boot', 'out/vendor_boot_patched.img']
+          print("Running:", ' '.join(cmd))
+          subprocess.check_call(cmd)
+          PYEOF
+            ls -lh work/base/vendor_boot.img out/vendor_boot_patched.img
+            echo "VBOOT_STATUS=PATCHED_OK"
+          else
+            echo "VBOOT_STATUS=NO_LOGICAL_FSTAB_FOUND"
+          fi
+
+      - name: Extract (Preserving SELinux), Debloat, & Repack my_stock / my_product
+        run: |
+          FSCK_XFLAG=""
+          if fsck.erofs --help 2>&1 | grep -q -- '--xattrs'; then
+            FSCK_XFLAG="--xattrs"
+          fi
           for p in my_product my_stock; do
             echo "=== Processing $p ==="
-            dump.erofs work/port/${p}.img | head -n 25 || true
-            mkdir -p unpacked/$p
-            sudo fsck.erofs --extract=unpacked/$p work/port/${p}.img
-            echo "--- SELinux xattr check ($p) ---"
-            SAMPLE=$(sudo find unpacked/$p -maxdepth 2 -type f | head -n 1)
-            sudo getfattr -d -m security.selinux "$SAMPLE" || echo "WARN: NO_SELINUX_XATTR_ON_$p"
-            echo "--- Largest top-level dirs BEFORE debloat ($p) ---"
-            sudo du -sh unpacked/$p/* 2>/dev/null | sort -hr | head -n 15
+            mkdir -p "unpacked/$p"
+            USED_MOUNT=0
+            if grep -qi erofs /proc/filesystems; then
+              mkdir -p "/tmp/mnt_$p"
+              if sudo mount -t erofs -o loop,ro "work/port/${p}.img" "/tmp/mnt_$p"; then
+                USED_MOUNT=1
+                ORIG_S=$(sudo find "/tmp/mnt_$p" -maxdepth 2 -type f | head -n 1)
+                echo "--- Original mounted SELinux ($p): $ORIG_S ---"
+                sudo getfattr -d -m security.selinux "$ORIG_S" || true
+                sudo ls -laZ "$ORIG_S" || true
+                sudo cp -a --preserve=all "/tmp/mnt_$p/." "unpacked/$p/"
+                sudo umount "/tmp/mnt_$p"
+              fi
+              rmdir "/tmp/mnt_$p" 2>/dev/null || true
+            fi
+            if [ "$USED_MOUNT" = "0" ]; then
+              echo "Fallback: fsck.erofs $FSCK_XFLAG --extract=unpacked/$p"
+              sudo fsck.erofs $FSCK_XFLAG --extract="unpacked/$p" "work/port/${p}.img"
+            fi
+            SAMPLE=$(sudo find "unpacked/$p" -maxdepth 2 -type f | head -n 1)
+            echo "--- Extracted SELinux check ($p): $SAMPLE ---"
+            XOUT=$(sudo getfattr -d -m security.selinux "$SAMPLE" 2>&1 || true)
+            echo "$XOUT"
+            sudo ls -laZ "$SAMPLE" || true
+            if ! echo "$XOUT" | grep -q 'security.selinux='; then
+              echo "WARN: MISSING_SELINUX_XATTR_ON_$p (method mount=$USED_MOUNT)"
+            else
+              echo "SELINUX_XATTR_OK_$p=YES"
+            fi
             for d in del-app del-app-pre; do
               if [ -d "unpacked/$p/$d" ]; then
-                echo "Clearing $p/$d:"
-                sudo ls -lh "unpacked/$p/$d"
+                echo "Clearing $p/$d"
                 sudo find "unpacked/$p/$d" -mindepth 1 -delete
               fi
             done
@@ -138,21 +298,29 @@ jobs:
               echo "Clearing $p/decouping_wallpaper"
               sudo find "unpacked/$p/decouping_wallpaper" -mindepth 1 -delete
             fi
-            echo "--- Largest dirs AFTER debloat ($p) ---"
-            sudo du -sh unpacked/$p/* 2>/dev/null | sort -hr | head -n 10
             if [ "${{ github.event.inputs.fs_type }}" = "erofs" ]; then
-              sudo mkfs.erofs -zlz4hc,9 work/port/${p}_new.img unpacked/$p
+              sudo mkfs.erofs -zlz4hc,9 "work/port/${p}_new.img" "unpacked/$p"
             else
-              SZ_MB=$(( $(sudo du -sm unpacked/$p | awk '{print $1}') * 110 / 100 + 64 ))
-              sudo truncate -s "${SZ_MB}M" work/port/${p}_new.img
-              sudo mkfs.ext4 -F -d unpacked/$p -L "$p" work/port/${p}_new.img
-              sudo e2fsck -fy work/port/${p}_new.img || true
+              SZ_MB=$(( $(sudo du -sm "unpacked/$p" | awk '{print $1}') * 110 / 100 + 64 ))
+              sudo truncate -s "${SZ_MB}M" "work/port/${p}_new.img"
+              sudo mkfs.ext4 -F -d "unpacked/$p" -L "$p" "work/port/${p}_new.img"
+              sudo e2fsck -fy "work/port/${p}_new.img" || true
             fi
-            sudo mv -f work/port/${p}_new.img work/port/${p}.img
-            sudo rm -rf unpacked/$p
+            sudo mv -f "work/port/${p}_new.img" "work/port/${p}.img"
+            if [ "${{ github.event.inputs.fs_type }}" = "erofs" ] && grep -qi erofs /proc/filesystems; then
+              mkdir -p "/tmp/vchk_$p"
+              if sudo mount -t erofs -o loop,ro "work/port/${p}.img" "/tmp/vchk_$p"; then
+                VS=$(sudo find "/tmp/vchk_$p" -maxdepth 2 -type f | head -n 1)
+                echo "--- Repacked EROFS SELinux check ($p): $VS ---"
+                sudo getfattr -d -m security.selinux "$VS" || true
+                sudo umount "/tmp/vchk_$p"
+              fi
+              rmdir "/tmp/vchk_$p" 2>/dev/null || true
+            fi
+            sudo rm -rf "unpacked/$p"
           done
 
-      - name: Check Final Fit Against mot_dp_group_a (8608808960 B)
+      - name: Check Final Fit & Pack super.img
         run: |
           MAX_GROUP=8608808960
           SUPER_SIZE=8613003264
@@ -184,8 +352,21 @@ jobs:
             ARGS+=(--sparse --output out/super.img)
             lpmake "${ARGS[@]}"
             ls -lh out/super.img
+            split -b 1800m -d out/super.img out/super.img.part
+            ls -lh out/super.img.part*
+            echo "SUPER_PACKED=OK"
           elif [ "$TOTAL" -gt "$MAX_GROUP" ]; then
-            echo "OVER_LIMIT: Still need to trim $(( (TOTAL - MAX_GROUP) / 1048576 + 64 )) MiB from my_stock / my_product."
+            echo "OVER_LIMIT: Need to trim $(( (TOTAL - MAX_GROUP) / 1048576 + 64 )) MiB more."
           else
-            echo "READY_TO_PACK: Fits inside mot_dp_group_a; install/supply lpmake to emit super.img."
+            echo "READY_TO_PACK: Fits inside mot_dp_group_a; supply lpmake_url to emit super.img."
           fi
+
+      - name: Upload Patched Output (If Built)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rhodep-coloros17-out
+          path: |
+            out/vendor_boot_patched.img
+            out/super.img.part*
+          if-no-files-found: ignore
