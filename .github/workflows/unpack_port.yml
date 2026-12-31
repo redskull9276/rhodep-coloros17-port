@@ -7,7 +7,7 @@ on:
         description: 'Direct URL to EvoX 12.4 rhodep ZIP'
         required: true
       port_url:
-        description: 'Direct URL to ColorOS 17 CPH2721 Full OTA ZIP'
+        description: 'Direct URL to ColorOS 17 CPH2865 Full OTA ZIP'
         required: true
 
 jobs:
@@ -25,34 +25,37 @@ jobs:
           docker-images: true
 
       - name: Install Linux Porting Tools
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y aria2 erofs-utils android-sdk-libsparse-utils p7zip-full cpio
-          URL=$(curl -s https://api.github.com/repos/ssut/payload-dumper-go/releases/latest \
-            | grep browser_download_url | grep 'linux_amd64.tar.gz' | head -n 1 | cut -d '"' -f 4)
-          curl -L "$URL" -o pdg.tar.gz
-          tar -xzf pdg.tar.gz payload-dumper-go
-          sudo mv payload-dumper-go /usr/local/bin/
+          sudo apt-get install -y aria2 erofs-utils android-sdk-libsparse-utils p7zip-full cpio file
+          gh release download --repo ssut/payload-dumper-go --pattern '*linux_amd64.tar.gz' -D /tmp/pdg
+          tar -xzf /tmp/pdg/*linux_amd64.tar.gz -C /tmp/pdg payload-dumper-go
+          sudo mv /tmp/pdg/payload-dumper-go /usr/local/bin/
           chmod +x /usr/local/bin/payload-dumper-go
+          payload-dumper-go -h || true
 
       - name: Download and Dump Base (EvoX 12.4)
         run: |
           mkdir -p work/base work/port
-          aria2c -x 16 -s 16 -o base.zip "${{ github.event.inputs.base_url }}"
+          aria2c -x 16 -s 16 -U "Mozilla/5.0" -o base.zip "${{ github.event.inputs.base_url }}"
+          ls -lh base.zip && file base.zip
           payload-dumper-go -l base.zip
           payload-dumper-go -p boot,vendor_boot,dtbo,vbmeta,vendor,odm -o work/base base.zip
           rm -f base.zip
 
       - name: Download and Dump Donor (ColorOS 17)
         run: |
-          aria2c -x 16 -s 16 -o port.zip "${{ github.event.inputs.port_url }}"
+          aria2c -x 16 -s 16 -U "Mozilla/5.0" -o port.zip "${{ github.event.inputs.port_url }}"
+          ls -lh port.zip && file port.zip
           payload-dumper-go -l port.zip | tee work/port_partitions.txt
           PARTS=$(grep -oE '\b(system|system_ext|product|my_[a-z_]+)\b' work/port_partitions.txt | sort -u | paste -sd, -)
           echo "Dumping partitions: $PARTS"
           payload-dumper-go -p "$PARTS" -o work/port port.zip
           rm -f port.zip
 
-      - name: Check Sizes and EROFS Structure
+      - name: Check Sizes, ABI, and EROFS Structure
         run: |
           df -h
           ls -lh work/base work/port
@@ -60,4 +63,5 @@ jobs:
             mkdir -p unpacked/my_product
             fsck.erofs --extract=unpacked/my_product work/port/my_product.img
             ls -la unpacked/my_product
+            grep -iE 'abilist|model|display|fingerprint|coloros|oplus' unpacked/my_product/build.prop 2>/dev/null | head -n 30 || true
           fi
