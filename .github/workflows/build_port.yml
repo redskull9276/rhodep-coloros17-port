@@ -1,0 +1,191 @@
+name: Build ColorOS 17 Port (rhodep)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Direct URL to LineageOS 24.0 rhodep ZIP'
+        required: true
+      port_url:
+        description: 'Fresh signed URL to ColorOS 17 CPH2865 Full OTA ZIP'
+        required: true
+      debloat_level:
+        description: 'Debloat depth for my_stock and my_product'
+        type: choice
+        options: [safe, aggressive]
+        default: aggressive
+      fs_type:
+        description: 'Repacked filesystem for my_stock and my_product'
+        type: choice
+        options: [erofs, ext4]
+        default: erofs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+
+      - name: Install Porting Tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 erofs-utils android-sdk-libsparse-utils attr e2fsprogs p7zip-full cpio lz4 zstd file python3 git
+          sudo apt-get install -y lpmake 2>/dev/null || echo "lpmake not in apt; size audit and patched images will still run"
+          gh release download --repo ssut/payload-dumper-go --pattern '*linux_amd64.tar.gz' -D /tmp/pdg
+          tar -xzf /tmp/pdg/*linux_amd64.tar.gz -C /tmp/pdg payload-dumper-go
+          sudo mv /tmp/pdg/payload-dumper-go /usr/local/bin/
+          chmod +x /usr/local/bin/payload-dumper-go
+          command -v lpmake || echo "MISSING_LPMAKE"
+
+      - name: Download and Dump Base (rhodep)
+        run: |
+          mkdir -p work/base work/port unpacked out
+          aria2c -x 16 -s 16 -U "Mozilla/5.0" -o base.zip "${{ github.event.inputs.base_url }}"
+          payload-dumper-go -q -p boot,vendor_boot,dtbo,vbmeta,vendor -o work/base base.zip
+          rm -f base.zip
+          file work/base/vendor.img work/base/vendor_boot.img
+
+      - name: Download and Dump Donor (ColorOS 17)
+        run: |
+          aria2c -x 16 -s 16 -U "Mozilla/5.0" -o port.zip "${{ github.event.inputs.port_url }}"
+          payload-dumper-go -l port.zip | tee work/port_partitions.txt
+          PARTS=$(grep -oE '\b(system|system_ext|product|my_[a-z_]+)\b' work/port_partitions.txt | sort -u | paste -sd, -)
+          echo "Dumping: $PARTS"
+          payload-dumper-go -q -p "$PARTS" -o work/port port.zip
+          rm -f port.zip
+
+      - name: Audit Donor 32-bit/64-bit ABI & Zygote
+        run: |
+          for p in system system_ext product; do
+            echo "=== $p ==="
+            mkdir -p /tmp/chk_$p
+            sudo fsck.erofs --extract=/tmp/chk_$p work/port/${p}.img
+            find /tmp/chk_$p -maxdepth 3 -name 'build.prop' -exec grep -iE 'abilist|zygote|ro\.system\.product\.cpu|ro\.build\.version\.release|ro\.build\.display\.id' {} + 2>/dev/null || true
+            ls -d /tmp/chk_$p/system/lib /tmp/chk_$p/system/lib64 /tmp/chk_$p/lib /tmp/chk_$p/lib64 /tmp/chk_$p/system/bin/app_process* /tmp/chk_$p/bin/app_process* 2>/dev/null || true
+            sudo rm -rf /tmp/chk_$p
+          done
+
+      - name: Patch vendor fstab.qcom for my_* & No AVB
+        run: |
+          VTYPE=$(file -b work/base/vendor.img)
+          echo "vendor.img type: $VTYPE"
+          PATCH_PY=$(cat << 'EOF'
+          import sys
+          path = sys.argv[1]
+          with open(path, 'r') as f:
+              lines = f.readlines()
+          out = []
+          for line in lines:
+              s = line
+              if 'logical' in s and 'first_stage_mount' in s:
+                  for token in (',avb=vbmeta_system', ',avb=vbmeta', ',avb'):
+                      s = s.replace(token, '')
+              out.append(s)
+          my_parts = ['my_bigball','my_carrier','my_engineering','my_heytap','my_manifest','my_product','my_region','my_stock']
+          existing = ''.join(out)
+          for p in my_parts:
+              if f'/{p} ' not in existing and f'/{p}\t' not in existing:
+                  out.append(f'{p:<55} /{p:<22} erofs   ro                                         wait,slotselect,logical,first_stage_mount\n')
+                  out.append(f'{p:<55} /{p:<22} ext4    ro,discard                                 wait,slotselect,logical,first_stage_mount\n')
+          with open(path, 'w') as f:
+              f.writelines(out)
+          EOF
+          )
+          if echo "$VTYPE" | grep -qi 'ext4'; then
+            mkdir -p mnt_vendor
+            if sudo tune2fs -l work/base/vendor.img 2>/dev/null | grep -q shared_blocks; then
+              sudo e2fsck -fy -E unshare_blocks work/base/vendor.img || true
+            fi
+            sudo mount -o loop,rw work/base/vendor.img mnt_vendor
+            sudo python3 -c "$PATCH_PY" mnt_vendor/etc/fstab.qcom
+            echo "=== Patched vendor fstab.qcom (tail) ==="
+            sudo tail -n 20 mnt_vendor/etc/fstab.qcom
+            sudo umount mnt_vendor
+          else
+            echo "vendor.img is not plain ext4 ($VTYPE); needs EROFS unpack/repack."
+          fi
+
+      - name: Extract, Check SELinux xattrs, Debloat, & Repack my_stock / my_product
+        run: |
+          for p in my_product my_stock; do
+            echo "=== Processing $p ==="
+            dump.erofs work/port/${p}.img | head -n 25 || true
+            mkdir -p unpacked/$p
+            sudo fsck.erofs --extract=unpacked/$p work/port/${p}.img
+            echo "--- SELinux xattr check ($p) ---"
+            SAMPLE=$(sudo find unpacked/$p -maxdepth 2 -type f | head -n 1)
+            sudo getfattr -d -m security.selinux "$SAMPLE" || echo "WARN: NO_SELINUX_XATTR_ON_$p"
+            echo "--- Largest top-level dirs BEFORE debloat ($p) ---"
+            sudo du -sh unpacked/$p/* 2>/dev/null | sort -hr | head -n 15
+            for d in del-app del-app-pre; do
+              if [ -d "unpacked/$p/$d" ]; then
+                echo "Clearing $p/$d:"
+                sudo ls -lh "unpacked/$p/$d"
+                sudo find "unpacked/$p/$d" -mindepth 1 -delete
+              fi
+            done
+            if [ "${{ github.event.inputs.debloat_level }}" = "aggressive" ] && [ -d "unpacked/$p/decouping_wallpaper" ]; then
+              echo "Clearing $p/decouping_wallpaper"
+              sudo find "unpacked/$p/decouping_wallpaper" -mindepth 1 -delete
+            fi
+            echo "--- Largest dirs AFTER debloat ($p) ---"
+            sudo du -sh unpacked/$p/* 2>/dev/null | sort -hr | head -n 10
+            if [ "${{ github.event.inputs.fs_type }}" = "erofs" ]; then
+              sudo mkfs.erofs -zlz4hc,9 work/port/${p}_new.img unpacked/$p
+            else
+              SZ_MB=$(( $(sudo du -sm unpacked/$p | awk '{print $1}') * 110 / 100 + 64 ))
+              sudo truncate -s "${SZ_MB}M" work/port/${p}_new.img
+              sudo mkfs.ext4 -F -d unpacked/$p -L "$p" work/port/${p}_new.img
+              sudo e2fsck -fy work/port/${p}_new.img || true
+            fi
+            sudo mv -f work/port/${p}_new.img work/port/${p}.img
+            sudo rm -rf unpacked/$p
+          done
+
+      - name: Check Final Fit Against mot_dp_group_a (8608808960 B)
+        run: |
+          MAX_GROUP=8608808960
+          SUPER_SIZE=8613003264
+          TOTAL=0
+          PARTS="system system_ext product vendor my_bigball my_carrier my_engineering my_heytap my_manifest my_product my_region my_stock"
+          echo "=== Final Partition Sizes ==="
+          for p in $PARTS; do
+            if [ "$p" = "vendor" ]; then IMG="work/base/vendor.img"; else IMG="work/port/${p}.img"; fi
+            SZ=$(stat -c%s "$IMG")
+            TOTAL=$((TOTAL + SZ))
+            printf "%-18s %12d bytes (%6d MiB)\n" "$p" "$SZ" "$((SZ / 1048576))"
+          done
+          DIFF=$((MAX_GROUP - TOTAL))
+          echo "-----------------------------------------"
+          echo "TOTAL: $TOTAL bytes ($((TOTAL / 1048576)) MiB)"
+          echo "LIMIT: $MAX_GROUP bytes ($((MAX_GROUP / 1048576)) MiB)"
+          echo "HEADROOM: $DIFF bytes ($((DIFF / 1048576)) MiB)"
+          if [ "$TOTAL" -le "$MAX_GROUP" ] && command -v lpmake >/dev/null; then
+            ARGS=(--metadata-size 65536 --super-name super --metadata-slots 3 --virtual-ab
+                  --device "super:${SUPER_SIZE}"
+                  --group "mot_dp_group_a:${MAX_GROUP}"
+                  --group "mot_dp_group_b:${MAX_GROUP}")
+            for p in $PARTS; do
+              if [ "$p" = "vendor" ]; then IMG="work/base/vendor.img"; else IMG="work/port/${p}.img"; fi
+              SZ=$(stat -c%s "$IMG")
+              ARGS+=(--partition "${p}_a:readonly:${SZ}:mot_dp_group_a" --image "${p}_a=${IMG}")
+              ARGS+=(--partition "${p}_b:readonly:0:mot_dp_group_b")
+            done
+            ARGS+=(--sparse --output out/super.img)
+            lpmake "${ARGS[@]}"
+            ls -lh out/super.img
+          elif [ "$TOTAL" -gt "$MAX_GROUP" ]; then
+            echo "OVER_LIMIT: Still need to trim $(( (TOTAL - MAX_GROUP) / 1048576 + 64 )) MiB from my_stock / my_product."
+          else
+            echo "READY_TO_PACK: Fits inside mot_dp_group_a; install/supply lpmake to emit super.img."
+          fi
